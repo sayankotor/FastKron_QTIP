@@ -4,13 +4,13 @@ This repository contains scripts and results for **post-training quantization (P
 
 Checkpoints are available on Hf🤗 :
 
-[qwen35-122b-a3b_2_4_bit (MOE)](https://huggingface.co/Sayankotor/qwen35-122b-a10b-k4e2)
+[qwen35-122b-a10b_2_4_bit (MOE)](https://huggingface.co/Sayankotor/qwen35-122b-a10b-k4e2)
 
 [qwen35-35b-a3b_2_4_bit (MOE)](https://huggingface.co/Sayankotor/qwen35-35b-a3b-FastKron-mixed)
 
-[qwen35-27b-a3b_2_bit](https://huggingface.co/Sayankotor/qwen35-27b-FastKron-2bit)
+[qwen35-27b-2_bit](https://huggingface.co/Sayankotor/qwen35-27b-FastKron-2bit)
 
-[qwen35-27b-a3b_4_bit](https://huggingface.co/Sayankotor/qwen35-27b-FastKron-4bit)
+[qwen35-27b-4_bit](https://huggingface.co/Sayankotor/qwen35-27b-FastKron-4bit)
 
 
 
