@@ -36,6 +36,10 @@ def get_hadK(n, transpose=False):
         assert (is_pow2(n // 76))
         K = 76
         hadK = get_had76().T if transpose else get_had76()
+    elif n % 68 == 0:  # qwen3.5-27b mlp intermediate 17408 = 68 * 256
+        assert (is_pow2(n // 68))
+        K = 68
+        hadK = get_had68().T if transpose else get_had68()
     elif n % 60 == 0:  # llama-1-13b 3x hidden
         assert (is_pow2(n // 60))
         K = 60
@@ -65,6 +69,35 @@ def get_hadK(n, transpose=False):
         K = 1
 
     return hadK, K
+
+
+def get_had68():
+    # Paley type-I construction: q=67 is prime and 67 % 4 == 3, giving a Hadamard
+    # matrix of order q+1 = 68. Needed for Qwen3.5 mlp intermediate 17408 = 68*256
+    # (17408 = 2^10 * 17; no had matrix with the 17 factor existed). Any valid
+    # +/-1 Hadamard works for incoherence processing as long as quantize and
+    # dequantize use the SAME matrix — they both call this function.
+    q = 67
+    qr = {(i * i) % q for i in range(1, q)}
+
+    def chi(a):
+        a %= q
+        if a == 0:
+            return 0
+        return 1 if a in qr else -1
+
+    n = q + 1
+    H = [[0] * n for _ in range(n)]
+    for i in range(n):
+        H[i][i] = 1
+    for j in range(1, n):
+        H[0][j] = 1
+        H[j][0] = -1
+    for i in range(1, n):
+        for j in range(1, n):
+            if i != j:
+                H[i][j] = chi(i - j)
+    return torch.FloatTensor(H)
 
 
 def matmul_hadU(X, transpose=False):

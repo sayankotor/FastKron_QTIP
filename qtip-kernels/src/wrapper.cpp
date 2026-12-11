@@ -656,7 +656,97 @@ void decompress_matvec_16_9_4_1_1024_1_8192(
 					    );
 
 
+// Ядро C (выходное): out-Hadamard + SV·scale + каст→bf16
+void out_hadamard(torch::Tensor &out, torch::Tensor &x, torch::Tensor &hadK,
+                  torch::Tensor &SV, double scale, int64_t K, bool add_zero);
+// Ядро A (входное): ×SU + in-Hadamard + /scale + каст→fp16
+void in_hadamard(torch::Tensor &out, torch::Tensor &x, torch::Tensor &hadK,
+                 torch::Tensor &SU, double scale, int64_t K);
+
+void decompress_matvec_16_9_2_1_10240_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_2_1_12288_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_2_1_17408_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_2_1_5120_1_17408(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_2_1_5120_1_6144(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_2_1_6144_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_10240_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_12288_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_17408_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_5120_1_17408(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_5120_1_6144(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+void decompress_matvec_16_9_4_1_6144_1_5120(
+    torch::Tensor &compressed,
+    torch::Tensor &codebook,
+    torch::Tensor &x,
+    torch::Tensor &out
+    );
+
+#include "fused_decode_binding.h"
+#include "k2_checked_call.h"
+#include "k2_gate_up_binding.h"
+at::Tensor k2_rms_decode(at::Tensor, at::Tensor, double);
+at::Tensor k2_rms_short_prefill(at::Tensor, at::Tensor, double);
+at::Tensor k2_gated_rms_decode(at::Tensor, at::Tensor, at::Tensor, double, int64_t);
+
+#include "k2_short_projection.h"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  k2_short::bind(m);
   m.def("decompress_matvec_16_9_2_1_256_1_256", &decompress_matvec_16_9_2_1_256_1_256, "decompress_matvec_16_9_2_1_256_1_256");
 
   m.def("decompress_matvec_16_9_2_1_5120_1_5120", &decompress_matvec_16_9_2_1_5120_1_5120, "decompress_matvec_16_9_2_1_5120_1_5120");
@@ -761,4 +851,27 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("decompress_matvec_16_9_2_1_5120_1_27648", &decompress_matvec_16_9_2_1_5120_1_27648, "decompress_matvec_16_9_2_1_5120_1_27648");
   m.def("decompress_matvec_16_9_3_1_5120_1_27648", &decompress_matvec_16_9_3_1_5120_1_27648, "decompress_matvec_16_9_3_1_5120_1_27648");
   m.def("decompress_matvec_16_9_4_1_5120_1_27648", &decompress_matvec_16_9_4_1_5120_1_27648, "decompress_matvec_16_9_4_1_5120_1_27648");
+
+  m.def("decompress_matvec_16_9_2_1_10240_1_5120", &decompress_matvec_16_9_2_1_10240_1_5120, "decompress_matvec_16_9_2_1_10240_1_5120");
+  m.def("decompress_matvec_16_9_2_1_12288_1_5120", &decompress_matvec_16_9_2_1_12288_1_5120, "decompress_matvec_16_9_2_1_12288_1_5120");
+  m.def("decompress_matvec_16_9_2_1_17408_1_5120", &decompress_matvec_16_9_2_1_17408_1_5120, "decompress_matvec_16_9_2_1_17408_1_5120");
+  m.def("decompress_matvec_16_9_2_1_5120_1_17408", &decompress_matvec_16_9_2_1_5120_1_17408, "decompress_matvec_16_9_2_1_5120_1_17408");
+  m.def("decompress_matvec_16_9_2_1_5120_1_6144", &decompress_matvec_16_9_2_1_5120_1_6144, "decompress_matvec_16_9_2_1_5120_1_6144");
+  m.def("decompress_matvec_16_9_2_1_6144_1_5120", &decompress_matvec_16_9_2_1_6144_1_5120, "decompress_matvec_16_9_2_1_6144_1_5120");
+  m.def("decompress_matvec_16_9_4_1_10240_1_5120", &decompress_matvec_16_9_4_1_10240_1_5120, "decompress_matvec_16_9_4_1_10240_1_5120");
+  m.def("decompress_matvec_16_9_4_1_12288_1_5120", &decompress_matvec_16_9_4_1_12288_1_5120, "decompress_matvec_16_9_4_1_12288_1_5120");
+  m.def("decompress_matvec_16_9_4_1_17408_1_5120", &decompress_matvec_16_9_4_1_17408_1_5120, "decompress_matvec_16_9_4_1_17408_1_5120");
+  m.def("decompress_matvec_16_9_4_1_5120_1_17408", &decompress_matvec_16_9_4_1_5120_1_17408, "decompress_matvec_16_9_4_1_5120_1_17408");
+  m.def("decompress_matvec_16_9_4_1_5120_1_6144", &decompress_matvec_16_9_4_1_5120_1_6144, "decompress_matvec_16_9_4_1_5120_1_6144");
+  m.def("decompress_matvec_16_9_4_1_6144_1_5120", &decompress_matvec_16_9_4_1_6144_1_5120, "decompress_matvec_16_9_4_1_6144_1_5120");
+  m.def("in_hadamard", &in_hadamard, "kernel A: SU + input Hadamard + /scale + cast to fp16");
+  m.def("make_fused_decode", &make_fused_decode);
+  m.def("k2_rms_short_prefill", &k2_rms_short_prefill);
+  m.def("k2_rms_decode", &k2_rms_decode);
+  m.def("k2_gated_rms_decode", &k2_gated_rms_decode);
+  m.def("k2_decode_weight_guard", &k2_decode_weight_guard);
+  m.def("prepare_gate_up", &gate_up::prepare);
+  m.def("make_checked_k2_call", &k2_checked::make);
+  m.def("out_hadamard", &out_hadamard, py::arg("out"), py::arg("x"), py::arg("hadK"),
+        py::arg("SV"), py::arg("scale"), py::arg("K"), py::arg("add_zero") = false);
 }

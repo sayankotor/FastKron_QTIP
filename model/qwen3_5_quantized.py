@@ -20,6 +20,10 @@ Quantized text projections (per config.quip_params, minus skip_list):
 Left fp16 (never quantized): router/gates in_proj_a/b, conv1d, norms, q/k_norm,
 embed_tokens, lm_head, and the entire vision tower.
 """
+import os
+import sys
+from functools import wraps
+
 import torch
 from torch import nn
 
@@ -29,6 +33,45 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 
 from lib.linear.quantized_linear import QuantizedLinear
 from lib.utils import get_hadK
+
+
+def _install_k2_decode_phase(model):
+    # A one-token prompt is still prefill. Use the outer Qwen cache metadata to
+    # distinguish it without reading a CUDA scalar or requiring a generate hook.
+    if getattr(model, '_has_k2_decode_phase', False):
+        return
+    original = model.forward
+
+    short_scope = None
+    if os.environ.get('QTIP_K2_PREFILL', '1') == '1':
+        from importlib.util import find_spec
+        if find_spec('triton') is not None:
+            from lib.utils.k2_prefill_launch import short_prefill
+            short_scope = short_prefill
+
+    @wraps(original)
+    def forward(*args, **kwargs):
+        ids = kwargs.get('input_ids', args[0] if args else None)
+        inputs = ids if ids is not None else kwargs.get('inputs_embeds', args[4] if len(args) > 4 else None)
+        cache = kwargs.get('past_key_values', args[3] if len(args) > 3 else None)
+        decoding = (inputs is not None and inputs.ndim >= 2 and inputs.shape[:2] == (1, 1)
+                    and getattr(cache, 'has_previous_state', False) is True)
+        token = _bs._K2_DECODE_PHASE.set(decoding)
+        try:
+            if (not decoding and short_scope is not None and inputs is not None
+                    and inputs.ndim >= 2 and inputs.shape[0] == 1 and 1 < inputs.shape[1] <= 128
+                    and not torch.is_grad_enabled() and not model.training):
+                scope = short_scope.set(True)
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    short_scope.reset(scope)
+            return original(*args, **kwargs)
+        finally:
+            _bs._K2_DECODE_PHASE.reset(token)
+
+    model.forward = forward
+    model._has_k2_decode_phase = True
 
 
 def materialize_hadK(model):
@@ -53,6 +96,31 @@ def materialize_hadK(model):
     # active under QTIP_CUDAGRAPH; the install functions themselves are no-ops when
     # already installed. install_dense_mlp_graph graphs the dense MLP; the
     # DeltaNet graph covers the linear_attention token-mixer.
+    if (_bs._FUSED_HAD and not _bs._CUDAGRAPH
+            and (getattr(model.config, 'quip_params', None) or {}).get('K') == 2
+            and os.environ.get('QTIP_K2_VERTICAL', 'abc') == 'abc'
+            and hasattr(sys.modules.get('qtip_kernels'), 'k2_decode_weight_guard')):
+        _install_k2_decode_phase(model)
+        factory = getattr(sys.modules['qtip_kernels'], 'prepare_gate_up', None)
+        if factory and os.environ.get('QTIP_K2_GATE_UP', '1') == '1':
+            from lib.linear.k2_gate_up import install_gate_up
+            install_gate_up(model, factory)
+        native = sys.modules['qtip_kernels']
+        if hasattr(native, 'k2_rms_decode') and os.environ.get('QTIP_K2_RMS', '1') == '1':
+            from lib.linear.k2_rms import install_decode_norms
+            install_decode_norms(model, native)
+    if (_bs._FUSED_HAD and not _bs._CUDAGRAPH
+            and (getattr(model.config, 'quip_params', None) or {}).get('K') == 4):
+        from lib.linear.k4_projection import install_decode_phase
+        install_decode_phase(model)
+        from importlib.util import find_spec
+        if find_spec('qtip_k4_gate') is not None:
+            from lib.linear.k4_gate import install_gate_up
+            install_gate_up(model)
+        native = sys.modules.get('qtip_kernels')
+        if hasattr(native, 'k2_rms_decode'):
+            from lib.linear.k4_norm import install_decode_norms
+            install_decode_norms(model, native)
     if _bs._CUDAGRAPH:
         install_dense_mlp_graph()
         install_deltanet_graph()
@@ -69,7 +137,15 @@ _MLP = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down"}
 def _swap(parent, attr, qp, dtype):
     """Replace parent.<attr> (an nn.Linear) with a QuantizedLinear of same shape."""
     lin = getattr(parent, attr)
-    q = QuantizedLinear(
+    projection = QuantizedLinear
+    if (_bs._FUSED_HAD and not _bs._CUDAGRAPH and qp.get('packed_for_kernel', True)
+            and (qp['K'], qp['V'], qp['L'], qp['tlut_bits'], qp['td_x'], qp['td_y'], qp['decode_mode'])
+            == (4, 2, 16, 9, 16, 16, 'quantlut_sym')):
+        from importlib.util import find_spec
+        if find_spec('qtip_k4_kernels') and hasattr(sys.modules.get('qtip_kernels'), 'k2_decode_weight_guard'):
+            from lib.linear.k4_projection import K4QuantizedLinear
+            projection = K4QuantizedLinear
+    q = projection(
         lin.in_features, lin.out_features,
         qp["td_x"], qp["td_y"], qp["L"], qp["K"], qp["V"],
         qp["tlut_bits"], qp["decode_mode"],

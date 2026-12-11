@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import itertools
 import math
 import os
@@ -18,6 +19,7 @@ from lib.utils.matmul_had import matmul_hadU_cuda, matmul_hadUt_cuda
 # hadK/trellis are constant per instance, so the graph is valid for any input vector
 # (proven: probe_cudagraph.py -> rel_err 0, 10.3x/chain). Off by default so the
 # quantize / prefill / bs>1 paths are byte-for-byte unchanged.
+_FUSED_HAD = os.environ.get("QTIP_FUSED_HAD", "0") == "1"
 _CUDAGRAPH = os.environ.get("QTIP_CUDAGRAPH", "0") == "1"
 
 # Global gate that must be True for any BitshiftLinear to enter the graph path.
@@ -27,6 +29,8 @@ _CUDAGRAPH = os.environ.get("QTIP_CUDAGRAPH", "0") == "1"
 # to capture the surrounding forward pass's still-pending async GPU work and
 # DEADLOCK. The generation driver turns this on only around the decode loop.
 _CAPTURE_ENABLED = False
+_K2_DECODE_PHASE = ContextVar("qtip_k2_decode_phase")
+_K2_SHORT_PREFILL = ContextVar("k2_short_prefill", default=False)
 
 
 _GRAPH_POOL = None
@@ -457,6 +461,19 @@ class BitshiftLinear(nn.Module):
         self.internal_dtype = dtype
         self.has_kernel = has_kernel
         self.scale = 32
+        self._k2_prefill = (
+            has_kernel and (L, K, V, tlut_bits, decode_mode) == (16, 2, 2, 9, 'quantlut_sym')
+            and tlut is not None and tlut.is_cuda and torch.cuda.get_device_capability(tlut.device) == (8, 0)
+            and os.environ.get('QTIP_K2_PREFILL', '1') == '1' and not _CUDAGRAPH
+        )
+        if self._k2_prefill:
+            from importlib.util import find_spec
+            self._k2_prefill = find_spec('triton') is not None
+        self._k2_prefill_scales = self._k2_prefill and os.environ.get('QTIP_K2_PREFILL_SCALES', '1') == '1'
+        self._k2_prefill_hadamard = self._k2_prefill_scales and os.environ.get('QTIP_K2_PREFILL_HADAMARD', '1') == '1'
+        if self._k2_prefill_hadamard:
+            from lib.utils.matmul_had import fast_hadamard_transform
+            self._k2_prefill_hadamard = fast_hadamard_transform is not None
 
     def get_hatW(self, unpacked_trellis, m, n):
         return self.cb.recons(unpacked_trellis).transpose(0, 1).transpose(
@@ -495,6 +512,9 @@ class BitshiftLinear(nn.Module):
                 matmul_hadU_cuda(hatW, had_left, K_left).T, had_right,
                 K_right).T.contiguous().to(self.internal_dtype)
 
+    def can_fuse(self, input, mode, rcp, n):
+        return mode == 'eval' and self.has_kernel and input.is_cuda and input.numel() == n and rcp == 0
+
     def forward(self,
                 input,
                 trellis,
@@ -507,8 +527,14 @@ class BitshiftLinear(nn.Module):
                 rcp,
                 tp_rank,
                 mode='eval',
+                owned_output=False,
                 **kwargs):
         n, m = len(SU), len(SV)
+
+        # Fused Hadamard path (ядра A/C): single-GPU bs=1 eval kernel-путь.
+        if owned_output or (_FUSED_HAD and self.can_fuse(input, mode, rcp, n)):
+            return self._fused_forward(input, trellis, SU, SV, had_left, had_right,
+                                       K_left, K_right, n, m, owned_output)
 
         # Steady-state decode: replay a per-instance CUDA graph instead of relaunching
         # the ~10 tiny kernels (Hadamard x2 + qtip matvec) of this linear every token.
@@ -518,8 +544,37 @@ class BitshiftLinear(nn.Module):
                                        had_right, K_left, K_right, rcp, tp_rank,
                                        n, m)
 
-        x = input.view(-1, n).to(torch.float32)
-        x = x * SU
+        had_shapes = ((1024, 1), (5120, 20), (6144, 12), (10240, 20), (12288, 12), (17408, 68))
+        use_hadamard = (self._k2_prefill_hadamard and input.ndim == 3 and input.shape[0] == 1 and input.shape[1] > 1 and
+                        (n, K_left) in had_shapes and (m, K_right) in had_shapes)
+        fuse_scales = (
+            self._k2_prefill and self._k2_prefill_scales and mode == 'eval' and rcp == 0 and self.scale == 32
+            and (input.numel() >= 128 * n or use_hadamard) and input.numel() < 2**31 and (input.numel() // n) * m < 2**31
+            and input.dtype == torch.bfloat16 and SU.dtype == torch.bfloat16 and SV.dtype == torch.float32
+            and self.cb.lut.dtype == torch.float16 and input.device == SU.device == SV.device == trellis.device
+            and input.is_cuda and torch.cuda.get_device_capability(input.device) == (8, 0)
+            and SU.ndim == SV.ndim == 1 and input.is_contiguous() and SU.is_contiguous() and SV.is_contiguous()
+            and not (input.is_neg() or SU.is_neg() or SV.is_neg()) and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled() and not torch.compiler.is_compiling() and not torch.jit.is_tracing()
+        )
+        use_hadamard = use_hadamard and fuse_scales
+        if use_hadamard:
+            if _K2_SHORT_PREFILL.get():
+                from lib.utils.k2_prefill_hadamard import short_transform as transform
+                from lib.utils.k2_short_projection import short_projection
+                output = short_projection(input, SU, SV, trellis, self.cb, had_left, had_right,
+                                          K_left, K_right)
+                if output is not None:
+                    return output
+            else:
+                from lib.utils.k2_prefill_hadamard import transform
+            x = transform(input.view(-1, n), SU, had_left, K_left, True)
+        elif fuse_scales:
+            from lib.utils.k2_prefill import scale_and_cast
+            x = scale_and_cast(input.view(-1, n), SU, torch.float32, 0)
+        else:
+            x = input.view(-1, n).to(torch.float32)
+            x = x * SU
 
         if mode == 'train-fixW':
             x = (x.to(self.internal_dtype) @ self.hatW.T).float()
@@ -529,8 +584,12 @@ class BitshiftLinear(nn.Module):
             if rcp == 1:
                 x = matmul_hadUt_cuda(x.reshape(-1, n // tp_rank), had_left,
                                       K_left).reshape(x.shape) / self.scale
-            else:
-                x = matmul_hadUt_cuda(x, had_left, K_left) / self.scale
+            elif not use_hadamard:
+                x = matmul_hadUt_cuda(x, had_left, K_left)
+                if fuse_scales:
+                    x = scale_and_cast(x.contiguous(), SU, torch.float16, 1)
+                else:
+                    x = x / self.scale
 
             if bs == 1 and self.has_kernel and os.environ.get('QTIP_BS1_TORCH','0') != '1':
                 # Fast path: bypass torch.ops.quip_lib dispatch.
@@ -608,10 +667,22 @@ class BitshiftLinear(nn.Module):
                         # fall back to the torch get_hatW dequant path (correct,
                         # slow, only hit during prefill). The fast bs==1 matvec
                         # decode kernel path above is untouched.
-                        _tr = self.cb.unpack_trellis(
-                            trellis, self.td_x * self.td_y)
-                        hatW = self.get_hatW(_tr, m, n)
-                        x = (x.to(hatW.dtype) @ hatW.T).float()
+                        hatW = None
+                        if (self._k2_prefill and bs > 1 and mode == 'eval' and rcp == 0
+                                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+                                and not torch.jit.is_tracing()):
+                            if _K2_SHORT_PREFILL.get():
+                                from lib.utils.k2_prefill import short_unpack as unpack
+                            else:
+                                from lib.utils.k2_prefill import unpack
+                            compact = (self.cb.tlut if input.ndim == 3 and input.shape[0] == 1
+                                       and input.shape[1] > 1 else None)
+                            hatW = unpack(trellis, self.cb.lut, m, n, small_lut=compact)
+                        if hatW is None:
+                            hatW = self.get_hatW_kernel(trellis, m, n)
+                        x = x.to(hatW.dtype) @ hatW.T
+                        if not use_hadamard:
+                            x = x.float()
                 else:
                     if mode == 'eval':
                         trellis = self.cb.unpack_trellis(
@@ -619,14 +690,60 @@ class BitshiftLinear(nn.Module):
                     hatW = self.get_hatW(trellis, m, n)
                     x = (x.to(hatW.dtype) @ hatW.T).float()
 
+            if use_hadamard:
+                return transform(x, SV, had_right, K_right, False).view(*input.shape[:-1], m)
             if rcp == 2:
                 x = matmul_hadU_cuda(x.reshape(-1, m // tp_rank), had_right,
                                      K_right).reshape(x.shape)
             else:
                 x = matmul_hadU_cuda(x, had_right, K_right)
 
+        if fuse_scales:
+            return scale_and_cast(x.contiguous(), SV, input.dtype, 2).view(*input.shape[:-1], m)
         x = x.to(SV.device) * (SV * self.scale)
         return x.view(*input.shape[:-1], m).to(input.dtype)
+
+    def _fused_forward(self, input, trellis, SU, SV, had_left, had_right,
+                       K_left, K_right, n, m, owned_output=False):
+        """Свёрнутый bs=1 eval: ядро A (×SU+WHT+K×K+/scale→fp16) -> matvec -> ядро C
+        (WHT+K×K+×SV·scale→bf16). Один запуск на обвязку вместо ~5+5. Single-GPU."""
+        import qtip_kernels as _qk
+        dev = input.device
+        if not hasattr(self, "_fused_init"):
+            self._fz_mv = getattr(_qk, f"decompress_matvec_16_9_{self.cb.K}_1_{m}_1_{n}")
+            self._fz_trellis = trellis.reshape(-1).view(torch.int32)
+            # The shared codebook can belong to a different projection with initially
+            # identical LUT values. Full k2 decode must follow its own live parameter.
+            sources = self.__dict__.get('_fz_parameters')
+            lut = self.cb.tlut if sources is None else sources['tlut']
+            self._fz_tlut = lut.reshape(-1)
+            self._fz_xin = torch.empty(n, dtype=torch.float16, device=dev)   # scratch вход matvec
+            self._fz_mvout = torch.empty((m, 1), dtype=torch.float32, device=dev)
+            self._fz_SU = SU.to(dev, torch.bfloat16).contiguous()
+            self._fz_SV = SV.to(dev, torch.float32).contiguous()
+            # эффективные K×K: вход — had_left.T (hadUt), выход — had_right (hadU)
+            self._fz_hadA = (had_left.t().contiguous().to(dev, torch.float32)
+                             if int(K_left) > 1 else torch.empty(0, device=dev, dtype=torch.float32))
+            self._fz_hadC = (had_right.contiguous().to(dev, torch.float32)
+                             if int(K_right) > 1 else torch.empty(0, device=dev, dtype=torch.float32))
+            self._fz_launch = _qk.make_fused_decode(
+                self.cb.K, self._fz_trellis, self._fz_tlut, self._fz_xin.view(n, 1),
+                self._fz_mvout, self._fz_hadA, self._fz_SU, self._fz_hadC, self._fz_SV,
+                float(self.scale), int(K_left), int(K_right))
+            self._fused_init = True
+        if owned_output and self._fz_launch is not None:
+            return self._fz_launch(input)
+        # ядро A: вход bf16 [n] -> scratch fp16 [n]
+        _qk.in_hadamard(self._fz_xin, input.reshape(n).to(torch.bfloat16),
+                        self._fz_hadA, self._fz_SU, float(self.scale), int(K_left))
+        # matvec (ядро B): читает scratch как half2 [n,1]
+        self._fz_mv(self._fz_mvout, self._fz_trellis, self._fz_xin.view(n, 1), self._fz_tlut)
+        # ядро C: matvec-выход fp32 [m] -> bf16 [m]
+        # Each caller owns the result; a later decode cannot overwrite it.
+        self._fz_y = torch.empty(m, dtype=torch.bfloat16, device=dev)
+        _qk.out_hadamard(self._fz_y, self._fz_mvout.reshape(m),
+                         self._fz_hadC, self._fz_SV, float(self.scale), int(K_right), owned_output)
+        return self._fz_y.view(*input.shape[:-1], m).to(input.dtype)
 
     def _bs1_eval(self, input, trellis, SU, SV, had_left, had_right, K_left,
                   K_right, rcp, tp_rank, n, m):

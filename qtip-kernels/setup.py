@@ -9,6 +9,7 @@ setup(
             sources=[
                 "src/wrapper.cpp",
                 "src/inference.cu",
+                "src/k2_rms.cu",
                 "src/qtip_torch.cu"
             ],
             extra_compile_args={

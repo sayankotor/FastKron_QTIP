@@ -177,14 +177,14 @@ __device__ inline void load_reg_cs(const uint16_t *__restrict__ compressed, int 
 
 }
 
-template <uint32_t L, uint32_t S, uint32_t R, uint32_t V, uint32_t M, uint32_t N, uint32_t K>
-__global__ static void
-__launch_bounds__(BLOCK_SIZE, 1)
-kernel_decompress_matvec(
+template <uint32_t L, uint32_t S, uint32_t R, uint32_t V, uint32_t M, uint32_t N, uint32_t K, bool Prefix>
+__device__ __forceinline__ void
+decode_matvec_tiles(
     float *__restrict__ out,
     const uint32_t *__restrict__ compressed,
     const half2 *__restrict__ x,
-    const half2 *__restrict__ codebook
+    const half2 *__restrict__ codebook,
+    float* debug_raw
 ) {
         // ** load codebook **
     extern __shared__ __align__(1<<(5+V+1)) half2 smem_codebook[];
@@ -220,7 +220,8 @@ kernel_decompress_matvec(
     constexpr uint32_t f16x2_per_x_tile = MMA_K / 2;
     constexpr uint32_t f32_per_out_tile = MMA_M;
 
-    uint32_t tileIdM = m_per_block * blockId;
+    uint32_t tileIdM = Prefix ? blockId : m_per_block * blockId;
+    const unsigned visits = Prefix ? (M / 32 + gridDim.x - 1 - blockId) / gridDim.x : m_per_block;
 
     constexpr uint32_t weight_block = 4;
     constexpr uint32_t u16_per_tile_block = u16_per_compressed_tile * weight_block; // one tile block per warp at a time
@@ -229,7 +230,7 @@ kernel_decompress_matvec(
 
 
 
-    for (uint32_t mi = 0; mi < m_per_block; mi+=1) {
+    for (uint32_t mi = 0; mi < visits; mi+=1) {
         if (tileIdM * 2 >= tileCountM) return;
         // ** load weight, start loop **
         int weight_idx = tileIdM * weight_row_step + warpId * u16_per_tile_block * 2 + laneId * (u16_per_tile_block / WARP_SIZE);
@@ -430,13 +431,38 @@ kernel_decompress_matvec(
             // TODO: https://forums.developer.nvidia.com/t/can-float4-be-used-for-atomicadd-efficiently/215692
             // two rows at a time
             float *out_tile = out + (tileIdM * 2) * f32_per_out_tile;
+            if constexpr (Prefix) {
+                if (debug_raw) debug_raw[tileIdM * 32 + laneId] = reduced;
+                #pragma unroll
+                for (int h = 1; h < 32; h *= 2) {
+                    float other = __shfl_xor_sync(FULL_MASK, reduced, h);
+                    reduced = (laneId & h) ? __fsub_rn(other, reduced) : __fadd_rn(reduced, other);
+                }
+            }
             out_tile[laneId] = reduced;
         }
-        if constexpr(m_per_block > 1) __syncthreads();
-        tileIdM += 1;
+        if constexpr (Prefix) {
+            if (mi + 1 < visits) __syncthreads();
+            tileIdM += gridDim.x;
+        } else {
+            if constexpr (m_per_block > 1) __syncthreads();
+            ++tileIdM;
+        }
     }
 }
 
+
+template <uint32_t L, uint32_t S, uint32_t R, uint32_t V, uint32_t M, uint32_t N, uint32_t K>
+__global__ static void
+__launch_bounds__(BLOCK_SIZE, 1)
+kernel_decompress_matvec(
+    float *__restrict__ out,
+    const uint32_t *__restrict__ compressed,
+    const half2 *__restrict__ x,
+    const half2 *__restrict__ codebook
+) {
+    decode_matvec_tiles<L,S,R,V,M,N,K,false>(out, compressed, x, codebook, nullptr);
+}
 
 // L: shift register bit-width
 // S: codebook index bit-width

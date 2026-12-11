@@ -18,6 +18,21 @@ Local copies (same weights):
 - `eval/eval_ppl_compressed.py` — perplexity (wikitext2 + c4).   # validation: PPL
 - `eval/eval_zeroshot.py` — task eval (gsm8k, ifeval, ...).      # validation: benchmarks
 
+## Optimized eager inference on A100
+
+Use the existing 2-bit or 4-bit checkpoint above. In the CUDA-enabled QTIP environment, run these commands from the FastKron_QTIP checkout. The measured environment used Python 3.12, PyTorch 2.7.1+cu126, Transformers 5.3.0, Triton 3.3.1, fast-hadamard-transform 1.0.4.post1, causal-conv1d 1.6.2.post1 and flash-linear-attention 0.5.1. Building the extensions requires the CUDA toolkit and a compatible C++ compiler.
+
+```sh
+export PYTHONPATH="$PWD:$PWD/qtip-kernels${PYTHONPATH:+:$PYTHONPATH}"
+(cd qtip-kernels && python setup.py build_ext --inplace)
+# Additional extensions for the 4-bit checkpoint
+(cd qtip-kernels && python setup_k4.py build_ext --inplace)
+export QTIP_FUSED_HAD=1 QTIP_CUDAGRAPH=0
+unset QTIP_MANIFEST
+```
+
+Run the load example below in the same environment. Use batch size 1 and keep the compressed projections in eval mode for eager prefill and decode.
+
 ## Load the model from HF
 
 ```python
@@ -37,11 +52,12 @@ model = Qwen3_5QuantizedForConditionalGeneration.from_pretrained(
 materialize_hadK(model)                           # required after load
 for m in model.modules():
     if isinstance(m, QuantizedLinear):
-        m.mode = "train-fixW"                     # unpack weights once (fast)
+        m.mode = "eval"                           # run the compressed eager paths
 
 tok = AutoTokenizer.from_pretrained(HF)
 ids = tok("The history of quantization", return_tensors="pt").input_ids.cuda()
-out = model.generate(ids, max_new_tokens=64, do_sample=False, use_cache=True)
+with torch.inference_mode():
+    out = model.generate(ids, max_new_tokens=64, do_sample=False, use_cache=True)
 print(tok.decode(out[0], skip_special_tokens=True))
 ```
 

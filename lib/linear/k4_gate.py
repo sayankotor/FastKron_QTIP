@@ -1,0 +1,82 @@
+"""Fuse the two independently quantized SwiGLU projections at cached decode."""
+from functools import wraps
+
+import torch
+from torch.nn.modules import module as hooks
+from transformers.activations import SiLUActivation
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5MLP
+
+from lib.codebook import bitshift
+from lib.linear.k2_gate_up import _plain
+from lib.linear.k4_projection import K4BitshiftLinear, K4QuantizedLinear, _decode_phase
+
+_linear_forward = K4QuantizedLinear.forward
+_child_forward = K4BitshiftLinear.forward
+_act_forward = SiLUActivation.forward
+_mlp_forward = Qwen3_5MLP.forward
+
+
+def _ready(q, direct):
+    if direct is None or q._k4_direct is not direct:
+        return False
+    child = direct[1]
+    return (_plain(q, K4QuantizedLinear, _linear_forward) and not q.training and not q.grad_ckpt
+            and q.mode == 'eval' and q.rcp == 0 and q.K == 4 and q.bias is None
+            and q.in_features == 5120 and q.out_features == 17408 and q.built_codebook_class
+            and q.K_left == 20 and q.K_right == 68 and q._modules['codebook_class'] is child
+            and _plain(child, K4BitshiftLinear, _child_forward) and child.has_kernel and child.scale == 32
+            and child._weights_current(q._buffers, q._parameters))
+
+
+def _install(mlp, tables, factory):
+    gate, up, act = mlp.gate_proj, mlp.up_proj, mlp.act_fn
+    original = mlp.forward
+    mlp._k4_gate_pair = None
+
+    @wraps(original)
+    def forward(x):
+        if (not _decode_phase.get(False) or not bitshift._FUSED_HAD or bitshift._CUDAGRAPH
+                or mlp.training or torch.is_grad_enabled() or torch.is_autocast_enabled()
+                or type(x) is not torch.Tensor or x.dtype != torch.bfloat16 or x.ndim == 0
+                or x.shape[-1] != 5120 or x.numel() != 5120 or torch.compiler.is_compiling()
+                or torch.jit.is_tracing() or hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+                or hooks._global_backward_hooks or hooks._global_backward_pre_hooks):
+            return original(x)
+        registry = mlp._modules
+        if (registry['gate_proj'] is not gate or registry['up_proj'] is not up
+                or registry['act_fn'] is not act or not _plain(act, SiLUActivation, _act_forward)):
+            return original(x)
+        pair = mlp._k4_gate_pair
+        if pair is not None:
+            g, u, launch = pair
+            if _ready(gate, g) and _ready(up, u):
+                product = launch(x)
+                if product is not None:
+                    return mlp.down_proj(product)
+            mlp._k4_gate_pair = None
+
+        result = original(x)
+        g, u = gate._k4_direct, up._k4_direct
+        if _ready(gate, g) and _ready(up, u):
+            key = (x.device, torch.cuda.current_stream(x.device).cuda_stream)
+            if key not in tables:
+                bits = torch.arange(65536, device=x.device, dtype=torch.int32).short()
+                tables[key] = torch.nn.functional.silu(bits.view(torch.bfloat16))
+            launch = factory(g[1]._gate_weights, g[1].scale, u[1]._gate_weights, u[1].scale, tables[key])
+            if launch is not None:
+                mlp._k4_gate_pair = (g, u, launch)
+        return result
+
+    mlp.forward = forward
+
+
+def install_gate_up(model):
+    import qtip_k4_gate
+    tables = {}
+    for layer in model.model.language_model.layers:
+        mlp = getattr(layer, 'mlp', None)
+        if (type(mlp) is Qwen3_5MLP and getattr(mlp.forward, '__func__', None) is _mlp_forward
+                and type(mlp.act_fn) is SiLUActivation
+                and all(type(q) is K4QuantizedLinear and q.K == 4 and q.in_features == 5120
+                        and q.out_features == 17408 for q in (mlp.gate_proj, mlp.up_proj))):
+            _install(mlp, tables, qtip_k4_gate.prepare)
